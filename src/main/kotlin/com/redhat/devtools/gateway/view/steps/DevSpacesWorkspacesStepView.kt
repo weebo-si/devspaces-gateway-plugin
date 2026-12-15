@@ -25,11 +25,13 @@ import com.intellij.util.ui.JBUI
 import com.redhat.devtools.gateway.DevSpacesBundle
 import com.redhat.devtools.gateway.DevSpacesConnection
 import com.redhat.devtools.gateway.DevSpacesContext
+import com.redhat.devtools.gateway.ThinClientConnectException
 import com.redhat.devtools.gateway.devworkspace.*
 import com.redhat.devtools.gateway.openshift.Projects
 import com.redhat.devtools.gateway.openshift.Utils
 import com.redhat.devtools.gateway.server.RemoteIDEServer
 import com.redhat.devtools.gateway.server.RemoteIDEServerStatus
+import com.redhat.devtools.gateway.util.ProgressCountdown
 import com.redhat.devtools.gateway.util.isCancellationException
 import com.redhat.devtools.gateway.util.isServerContainerNotFound
 import com.redhat.devtools.gateway.util.messageWithoutPrefix
@@ -38,6 +40,7 @@ import com.redhat.devtools.gateway.view.steps.workspaces.DevWorkspaceTableModel
 import com.redhat.devtools.gateway.view.steps.workspaces.DevWorkspacesTable
 import com.redhat.devtools.gateway.view.ui.Dialogs
 import com.redhat.devtools.gateway.view.ui.Dialogs.confirmUnknownEditor
+import com.redhat.devtools.gateway.view.ui.ProgressDialogParent
 import com.redhat.devtools.gateway.view.ui.onDoubleClick
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -70,7 +73,7 @@ class DevSpacesWorkspacesStepView(
     override val component = panel {
         row {
             label(DevSpacesBundle.message("connector.wizard_step.remote_server_connection.title")).applyToComponent {
-                font = JBFont.h2().asBold()
+                font = JBFont.h3().asBold()
             }
         }
 
@@ -135,7 +138,7 @@ class DevSpacesWorkspacesStepView(
         if (!item.editor.kind.isConnectable) {
             return false
         }
-        if (!isRunning(workspace)) {
+        if (!workspace.isRunning) {
             return false
         }
         if (item.editor.kind == WorkspaceEditorKind.UNKNOWN) {
@@ -196,7 +199,8 @@ class DevSpacesWorkspacesStepView(
             },
             DevSpacesBundle.message("connector.loader.devspaces.fetching.text"),
             true,
-            null
+            null,
+            ProgressDialogParent.component()
         )
     }
 
@@ -310,7 +314,8 @@ class DevSpacesWorkspacesStepView(
             },
             progressTitle,
             true,
-            null
+            null,
+            ProgressDialogParent.component()
         )
     }
 
@@ -355,7 +360,8 @@ class DevSpacesWorkspacesStepView(
             },
             "Connect to Workspace IDE",
             true,
-            null
+            null,
+            ProgressDialogParent.component()
         )
 
         errorToThrow?.let { throw it }
@@ -367,7 +373,7 @@ class DevSpacesWorkspacesStepView(
             DevWorkspaces(devSpacesContext.client).waitPhase(
                 devSpacesContext.devWorkspace.namespace,
                 devSpacesContext.devWorkspace.name,
-                DevWorkspaces.RUNNING,
+                DevWorkspace.RUNNING,
                 DevWorkspaces.RUNNING_TIMEOUT,
                 checkCancelled
             )
@@ -380,27 +386,54 @@ class DevSpacesWorkspacesStepView(
                 try {
                     watchManager?.stop()
                     try {
-                        runBlocking(Dispatchers.IO) {
-                            DevSpacesConnection(devSpacesContext).connect(
-                                { refreshSelectedAndButtons() },
-                                { enableButtons() },
-                                {
-                                    if (waitDevWorkspaceStopped(devSpacesContext.devWorkspace)) {
-                                        refreshSelectedAndButtons()
-                                    }
-                                }
-                            )
+                        val progressIndicator =
+                            ProgressCountdown(ProgressManager.getInstance().progressIndicator)
+                        try {
+                            val checkCancelled = {
+                                if (progressIndicator.isCanceled) throw CancellationException()
+                            }
+                            runBlocking(Dispatchers.IO) {
+                                DevSpacesConnection(devSpacesContext).connect(
+                                    { refreshSelectedAndButtons() },
+                                    { enableButtons() },
+                                    {
+                                        if (waitDevWorkspaceStopped(devSpacesContext.devWorkspace)) {
+                                            refreshSelectedAndButtons()
+                                        }
+                                    },
+                                    onProgress = { progressEvent ->
+                                        progressIndicator.update(
+                                            progressEvent.title,
+                                            progressEvent.message,
+                                            progressEvent.countdownSeconds
+                                        )
+                                    },
+                                    checkCancelled = checkCancelled
+                                )
+                            }
+                        } finally {
+                            Disposer.dispose(progressIndicator)
                         }
                     } finally {
                         watchManager?.start(cachedWatchResourceVersions)
                     }
                 } catch (e: Exception) {
+                    if (e.isCancellationException()) {
+                        return@runProcessWithProgressSynchronously
+                    }
                     refreshSelectedAndButtons()
                     thisLogger().error("Workspace IDE connection failed.", e)
-                    if (e.isServerContainerNotFound()) {
-                        Dialogs.error(NO_JETBRAINS_IDE_CONTAINER_MESSAGE, "Cannot Connect to Workspace IDE")
-                    } else {
-                        Dialogs.error(
+                    when {
+                        e.isServerContainerNotFound() -> Dialogs.error(
+                            NO_JETBRAINS_IDE_CONTAINER_MESSAGE,
+                            "Cannot Connect to Workspace IDE"
+                        )
+                        // classified thin-client failures carry their own dialog title
+                        e is ThinClientConnectException -> Dialogs.error(
+                            e.messageWithoutPrefix() ?: "Could not connect to workspace IDE",
+                            e.title
+                        )
+                        else -> Dialogs.error(
                             e.messageWithoutPrefix() ?: "Could not connect to workspace IDE",
                             "Connection Error"
                         )
@@ -409,7 +442,8 @@ class DevSpacesWorkspacesStepView(
             },
             DevSpacesBundle.message("connector.loader.devspaces.connecting.text"),
             true,
-            null
+            null,
+            ProgressDialogParent.component()
         )
     }
 
@@ -423,7 +457,7 @@ class DevSpacesWorkspacesStepView(
             .waitPhase(
                 devWorkspace.namespace,
                 devWorkspace.name,
-                DevWorkspaces.STOPPED,
+                DevWorkspace.STOPPED,
                 30
             ) }
     }
@@ -432,8 +466,8 @@ class DevSpacesWorkspacesStepView(
         invokeLater(ModalityState.any()) {
             val workspace = getSelectedWorkspace()
 
-            startDevWorkspaceButton.isEnabled = isStopped(workspace)
-            stopDevWorkspaceButton.isEnabled = isRunning(workspace)
+            startDevWorkspaceButton.isEnabled = workspace?.isStopped == true
+            stopDevWorkspaceButton.isEnabled = workspace?.isRunning == true
 
             refreshNextButton()
         }
@@ -445,15 +479,7 @@ class DevSpacesWorkspacesStepView(
 
     override fun isNextEnabled(): Boolean {
         val item = getSelectedWorkspaceListItem() ?: return false
-        return item.editor.kind.isConnectable && isRunning(item.workspace)
-    }
-
-    private fun isStopped(workspace: DevWorkspace?): Boolean {
-        return workspace?.started == false
-    }
-
-    private fun isRunning(workspace: DevWorkspace?): Boolean {
-        return workspace?.running ?: false
+        return item.editor.kind.isConnectable && item.workspace.isRunning
     }
 
     fun refreshNextButton() {

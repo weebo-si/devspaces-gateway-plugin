@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025 Red Hat, Inc.
+ * Copyright (c) 2024-2026 Red Hat, Inc.
  * This program and the accompanying materials are made
  * available under the terms of the Eclipse Public License 2.0
  * which is available at https://www.eclipse.org/legal/epl-2.0/
@@ -57,13 +57,10 @@ class DevWorkspaces(private val client: ApiClient) {
     private val customApi = CustomObjectsApi(client)
 
     companion object {
-        const val FAILED: String = "Failed"
-        const val RUNNING: String = "Running"
-        const val STOPPED: String = "Stopped"
-        const val STARTING: String = "Starting"
-        const val STOPPING: String = "Stopping"
-
         const val RUNNING_TIMEOUT: Long = 300
+
+        /** Field selector that matches only the DevWorkspace called [name]. */
+        fun nameSelector(name: String): String = "metadata.name=$name"
     }
 
     @Throws(ApiException::class)
@@ -76,7 +73,7 @@ class DevWorkspaces(private val client: ApiClient) {
                 "devworkspaces"
             ).execute()
         } catch (e: ApiException) {
-            if (e.isSkippableNamespaceForDevWorkspaceListing(namespace)) {
+            if (e.isSkippableNamespaceForDevWorkspaceListing()) {
                 thisLogger().info("Ignored: ${e.message}")
                 return DevWorkspaceListResult(emptyList(), null)
             } else {
@@ -98,6 +95,25 @@ class DevWorkspaces(private val client: ApiClient) {
             templates.map,
             templatesUnavailable = templates.unavailable
         )
+    }
+
+    /**
+     * LIST for watch 410 recovery — never swallows; callers must catch.
+     * Unlike [listWithResult], 403/404/CRD-missing propagate so the watch path
+     * can keep existing table rows instead of treating a failed list as empty.
+     */
+    @Throws(ApiException::class)
+    internal fun listForWatchResume(namespace: String): DevWorkspaceRelistResult {
+        val response = customApi.listNamespacedCustomObject(
+            "workspace.devfile.io",
+            "v1alpha2",
+            namespace,
+            "devworkspaces"
+        ).execute()
+        val items = (Utils.getValue(response, arrayOf("items")) as List<*>)
+            .map { DevWorkspace.from(it) }
+        val rv = Utils.getValue(response, arrayOf("metadata", "resourceVersion")) as String?
+        return DevWorkspaceRelistResult(items, rv)
     }
 
     @Throws(ApiException::class)
@@ -142,7 +158,7 @@ class DevWorkspaces(private val client: ApiClient) {
             val map = items
                 .map { DevWorkspaceTemplate.from(it) }
                 .flatMap { templ ->
-                    templ.ownerRefencesUids.map { uid -> uid to templ }
+                    templ.ownerReferencesUids.map { uid -> uid to templ }
                 }
                 .groupBy(
                     keySelector = { it.first },   // UID
@@ -158,7 +174,7 @@ class DevWorkspaces(private val client: ApiClient) {
         }
     }
 
-@Throws(ApiException::class)
+    @Throws(ApiException::class)
     fun start(namespace: String, name: String) {
         DevWorkspacePatch(namespace, name, client) {
             get(namespace, name)
@@ -173,17 +189,66 @@ class DevWorkspaces(private val client: ApiClient) {
     }
 
     @Throws(ApiException::class)
-    fun isRestarting(namespace: String, workspaceName: String): Boolean {
+    fun hasRestartAnnotation(namespace: String, workspaceName: String): Boolean {
         return DevWorkspacePatch(namespace, workspaceName, client) {
             get(namespace, workspaceName)
         }.hasRestartAnnotation()
     }
 
     @Throws(ApiException::class)
-    fun removeRestarting(namespace: String, workspaceName: String) {
-        DevWorkspacePatch(namespace, workspaceName, client) {
+    fun removeRestartAnnotation(namespace: String, workspaceName: String): String? {
+        return DevWorkspacePatch(namespace, workspaceName, client) {
             get(namespace, workspaceName)
-        }.removeRestartAnnotation()
+        }.removeRestartAnnotation()?.resourceVersion
+    }
+
+    /**
+     * Replaces [DevWorkspace.SPEC_TEMPLATE_PATH] with the template the remote IDE published.
+     *
+     * @param namespace the namespace of the DevWorkspace
+     * @param name the name of the DevWorkspace
+     * @param template the template to apply
+     * @throws ApiException if the Kubernetes API call fails
+     */
+    @Throws(ApiException::class)
+    fun setSpecTemplate(namespace: String, name: String, template: Map<String, Any?>) {
+        DevWorkspacePatch(namespace, name, client) {
+            get(namespace, name)
+        }.setSpecTemplate(template)
+    }
+
+    /**
+     * Removes [DevWorkspace.PENDING_TEMPLATE_KEY] that carries the pending devfile template.
+     *
+     * @return the resource version of the patched workspace, or `null` when there was no
+     *   pending template to remove
+     * @throws ApiException if the Kubernetes API call fails
+     */
+    @Throws(ApiException::class)
+    fun removePendingTemplate(namespace: String, name: String): String? {
+        return DevWorkspacePatch(namespace, name, client) {
+            get(namespace, name)
+        }.removePendingTemplate()?.resourceVersion
+    }
+
+    /**
+     * Removes both annotations that make up a restart request: [DevWorkspace.RESTART_KEY] and
+     * [DevWorkspace.PENDING_TEMPLATE_KEY].
+     *
+     * Both are removed in one patch that is conditional on the workspace version read by the
+     * patch, so a request published concurrently is never partially deleted.
+     *
+     * @return the resource version of the cleanup write, or `null` when neither annotation
+     *   needed removing
+     * @throws ApiException when the cleanup fails, including a rejected conditional patch (422)
+     *   caused by a concurrently published request; an already absent annotation is treated as
+     *   success.
+     */
+    @Throws(ApiException::class)
+    fun removeRestartRequest(namespace: String, name: String): String? {
+        return DevWorkspacePatch(namespace, name, client) {
+            get(namespace, name)
+        }.removeRestartRequest()?.resourceVersion
     }
 
     @Throws(IOException::class, ApiException::class, CancellationException::class)
@@ -200,7 +265,7 @@ class DevWorkspaces(private val client: ApiClient) {
             start(namespace, name)
         }
 
-        if (!runBlocking { waitPhase(namespace, name, RUNNING, timeoutSec, checkCancelled) }) {
+        if (!runBlocking { waitPhase(namespace, name, DevWorkspace.RUNNING, timeoutSec, checkCancelled) }) {
             throw IOException("Workspace '$name' is not running after $timeoutSec seconds")
         }
     }
@@ -219,7 +284,7 @@ class DevWorkspaces(private val client: ApiClient) {
             stop(namespace, name)
         }
 
-        if (!runBlocking { waitPhase(namespace, name, STOPPED, timeoutSec, checkCancelled) }) {
+        if (!runBlocking { waitPhase(namespace, name, DevWorkspace.STOPPED, timeoutSec, checkCancelled) }) {
             throw IOException("Workspace '$name' has not stopped after $timeoutSec seconds")
         }
     }
@@ -250,42 +315,8 @@ class DevWorkspaces(private val client: ApiClient) {
                 when (devWorkspace.phase) {
                     desiredPhase
                         -> return@withTimeoutOrNull true
-                    FAILED
+                    DevWorkspace.FAILED
                         -> return@withTimeoutOrNull false
-                }
-
-                delay(1000L)
-            }
-
-            @Suppress("UNREACHABLE_CODE")
-            false
-        } ?: false
-    }
-
-    // Waits until the DevWorkspace goes out of any the given phases
-    @Throws(ApiException::class, IOException::class, CancellationException::class)
-    suspend fun waitPhaseChanges(
-        namespace: String,
-        name: String,
-        currentPhases: Collection<String>,
-        timeout: Long, // in seconds
-        checkCancelled: (() -> Unit)? = null
-    ): Boolean {
-        @Suppress("ConvertLongToDuration")
-        return withTimeoutOrNull(timeout * 1000L) {
-            while (true) {
-                checkCancelled?.invoke()
-
-                val devWorkspace = try {
-                    DevWorkspaces(client).get(namespace, name)
-                } catch (e: Exception) {
-                    delay(1000L)
-                    continue
-                }
-
-                checkCancelled?.invoke()
-                if (devWorkspace.phase !in currentPhases) {
-                    return@withTimeoutOrNull true // phase changed out of the given set
                 }
 
                 delay(1000L)
@@ -338,7 +369,7 @@ class DevWorkspaces(private val client: ApiClient) {
      * Non-skippable: 401 (Unauthorized) propagates/rethrows, and other errors
      * propagate normally.
      */
-    private fun ApiException.isSkippableNamespaceForDevWorkspaceListing(namespace: String): Boolean = when {
+    private fun ApiException.isSkippableNamespaceForDevWorkspaceListing(): Boolean = when {
         isDevWorkspaceCrdMissing() -> true
         isForbidden() -> true
         isNotFound() -> true

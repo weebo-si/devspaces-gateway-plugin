@@ -11,7 +11,24 @@
     <resource-bundle>messages.DevSpacesBundle</resource-bundle>
 
     <extensions defaultExtensionNs="com.jetbrains">
+        <!-- Collection EP: both registered, no override/order. Complementary isAvailable() → exactly one listed; see DaemonConnectionFlow. -->
+        <!-- Classic tile/dialog: pre-2026.3 and Gateway -->
         <gatewayConnector implementation="com.redhat.devtools.gateway.DevSpacesConnector"/>
+        <!-- Tab-embedded wizard: IDEA 2026.3 daemon flow -->
+        <gatewayConnector implementation="com.redhat.devtools.gateway.DevSpacesDaemonFlowConnector"/>
         <gatewayConnectionProvider implementation="com.redhat.devtools.gateway.DevSpacesConnectionProvider"/>
+    </extensions>
+
+    <!--
+      Serves the JetBrains Client download from the local Dev Spaces mirror while a
+      connection is being established, so that first-time client downloads survive
+      unstable networks (the platform downloader cannot resume interrupted transfers).
+      See com.redhat.devtools.gateway.download.DevSpacesClientMirror.
+    -->
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService
+                serviceInterface="com.intellij.remoteDev.downloader.JetBrainsClientDownloaderConfigurationProvider"
+                serviceImplementation="com.redhat.devtools.gateway.download.DevSpacesClientDownloaderConfigurationProvider"
+                overrides="true"/>
     </extensions>
 </idea-plugin>

@@ -58,6 +58,7 @@ internal class DevWorkspaceTableController(
         createWatch = { ns, latestResourceVersion ->
             devWorkspaces.createWatcher(ns, latestResourceVersion = latestResourceVersion)
         },
+        relist = { ns -> devWorkspaces.listForWatchResume(ns) },
         listener = DevWorkspaceTableUpdater(workspacesTableModel, editorResolver),
         scope = scope
     )
