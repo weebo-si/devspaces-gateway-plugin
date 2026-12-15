@@ -11,5 +11,5 @@
  */
 package com.redhat.devtools.gateway.help
 
-const val DEVSPACES_DOC_LINK = "https://access.redhat.com/documentation/en-us/red_hat_openshift_dev_spaces"
+const val DEVSPACES_DOC_LINK = "https://github.com/weebo-si/che-docs"
 
